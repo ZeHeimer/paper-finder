@@ -22,15 +22,18 @@ Type a DOI, title or topic. Paper Finder finds the paper, warns you about **pred
    `pypdf` is optional. It catches PDFs that are the wrong paper.
 4. Copy `email.example.txt` to `email.txt` and put your real email in it. It is sent only to Unpaywall, Crossref and OpenAlex (they give faster service to polite clients). Unpaywall needs it.
 5. Optional: get a free OpenAlex key at https://openalex.org/settings/api-key and save it as one line in `openalex_key.txt` (or set env `OPENALEX_API_KEY`). Without a key the daily quota is small, and topic search falls back to Europe PMC.
-6. Run:
-   ```
-   python paper_finder.py
-   ```
+6. Run it, either way:
+   - **Windows, double-click:** open `Paper Finder.bat`.
+   - **Terminal (any system):**
+     ```
+     python paper_finder.py
+     ```
+7. Optional, Windows: right-click `Create Shortcut.ps1` and choose **Run with PowerShell**. It puts a "Paper Finder" shortcut with an icon on your Desktop.
 
 ## Use
 
 ```
-python paper_finder.py                          # interactive
+python paper_finder.py                          # interactive (or double-click "Paper Finder.bat")
 python paper_finder.py "10.1371/journal.pone.0033288"
 python paper_finder.py --email me@x.org "10.1371/journal.pone.0033288"
 python paper_finder.py --file list.txt          # one DOI or title per line, # = comment
