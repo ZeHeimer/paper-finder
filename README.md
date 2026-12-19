@@ -5,7 +5,7 @@ Type a DOI, title or topic. Paper Finder finds the paper, warns you about **pred
 ## Features
 
 - **DOI lookup**: paste a DOI or a doi.org URL. Clean papers download and open. Predatory or retracted ones ask for your OK first.
-- **Topic search** (`testosterone when squatting`): a ranked list with year, citations per year, study type (RCT, review, ...), sample size (`n=`) and a free-PDF flag. Synonyms are added for you.
+- **Topic search**: a ranked list with year, citations per year, study type (RCT, review, ...), sample size (`n=`) and a free-PDF flag. Synonyms are added for you.
 - **Abstract preview** with colour-coded keywords and separate Background / Methods / Results / Conclusion sections.
 - **Legal open-access sources only**: Unpaywall, OpenAlex, CORE, Semantic Scholar, Europe PMC. It tries them in parallel and keeps the first PDF that really matches the paper.
 - **Safety checks**: predatory journal and publisher lists, plus Crossref retraction notices.
@@ -36,16 +36,7 @@ python paper_finder.py --email me@x.org "10.1371/journal.pone.0033288"
 python paper_finder.py --file list.txt          # one DOI or title per line, # = comment
 ```
 
-Example topic session:
-
-```
-Study> testosterone when squatting
-   #  Year  Cit/yr  Type     N      Free Title  (journal)
-   1  2001  3.5     article  n=47   -    Testosterone Responses after Resistance Exercise in Women ...
-   3  2010  39.5    review   -      -    Testosterone Physiology in Resistance Exercise and Training ...
-   9  2025  2.0     article  n=20   PDF  Comparing the Effects of Linear and Undulating Periodized ...
-  Pick # (1,3-5) | a# abstract | m=more | d=newest c=cites/yr n=sample size r=relevance | Enter=cancel >
-```
+In topic search, type what you are looking for, then use these keys:
 
 | Key | Does |
 |---|---|
