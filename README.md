@@ -1,6 +1,6 @@
 # Paper Finder
 
-Type a DOI, title or topic. Paper Finder finds the paper, warns you about **predatory journals** and **retractions**, and downloads a **free, legal PDF** plus a `.bib` citation.
+Type a DOI, title or topic. Paper Finder finds the paper, warns you about **predatory journals** and **retractions**, and downloads a **free, legal PDF** plus a `.bib` citation. Type a journal's **ISSN** to check the journal on its own: predatory lists, DOAJ and citation record, with a verdict.
 
 ## Features
 
