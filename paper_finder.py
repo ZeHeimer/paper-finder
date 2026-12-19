@@ -1,4 +1,5 @@
 """Find a paper's DOI/ISSN, check predatory lists and retractions, fetch a free legal PDF.
+Type a journal ISSN (0028-0836) to check the journal alone: predatory lists + DOAJ, with a verdict.
 
 Usage: python paper_finder.py                (interactive window)
        python paper_finder.py [--email YOU@MAIL] [--file LIST.txt] "DOI or title" ...
@@ -32,6 +33,8 @@ KEY_FILE = HERE / "openalex_key.txt"  # optional free key from openalex.org: lif
 LIMITED = set()  # hosts whose free daily quota ran out during this run
 MAILTO = None  # set once from the user's email; see use_email()
 DOI_RE = re.compile(r"10\.\d{4,9}/\S+", re.I)
+ESTABLISHED_H = 30  # OpenAlex h-index from which a journal not in DOAJ still counts as established
+ISSN_RE = re.compile(r"^(?:issn[:\s]*)?(\d{4})-?(\d{3}[\dX])$", re.I)
 NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -53,6 +56,19 @@ def field(label, value, *styles):
 def extract_doi(text):
     m = DOI_RE.search(text)
     return m.group(0).rstrip(".,;)").lower() if m else None
+
+
+def issn_of(text):
+    """'0028-0836', '00280836', 'ISSN 0028-0836' -> '0028-0836'; None if the text is not shaped like an ISSN."""
+    m = ISSN_RE.match(text.strip())
+    return f"{m[1]}-{m[2].upper()}" if m else None
+
+
+def issn_valid(issn):
+    """ISSN check digit (weights 8..2, mod 11) - catches typos before any request."""
+    d = issn.replace("-", "")
+    check = (11 - sum(int(c) * (8 - i) for i, c in enumerate(d[:7])) % 11) % 11
+    return d[7] == ("X" if check == 10 else str(check))
 
 
 def norm(s):
@@ -754,6 +770,44 @@ def choose_study(query, lists, ask=input):
         bg.shutdown(wait=False, cancel_futures=True)
 
 
+def journal_check(issn, lists):
+    """Is this journal OK? Name from Crossref, predatory lists, DOAJ membership; prints a verdict."""
+    say(f"\n=== ISSN {issn}", "bold", "cyan")
+    if not issn_valid(issn):
+        return say("  Invalid ISSN (check digit does not match). Look for a typo.", "red")
+    doaj_job = _BG.submit(get_json, f"https://doaj.org/api/search/journals/issn%3A{issn}")
+    oa_job = _BG.submit(get_json, f"https://api.openalex.org/sources/issn:{issn}",
+                        select="display_name,works_count,cited_by_count,summary_stats")
+    m = ((get_json(f"https://api.crossref.org/journals/{issn}") or {}).get("message")) or {}
+    d = next(iter((doaj_job.result() or {}).get("results") or []), {}).get("bibjson") or {}
+    o = oa_job.result() or {}
+    h = (o.get("summary_stats") or {}).get("h_index") or 0
+    title = m.get("title") or d.get("title") or o.get("display_name") or ""
+    publisher = m.get("publisher") or (d.get("publisher") or {}).get("name") or ""
+    if not title:
+        return say("  No journal found for this ISSN.", "red")
+    hit = check_predatory(title, publisher, lists)
+    subjects = ", ".join(s["name"] for s in (m.get("subjects") or [])[:3])
+    print(field("Journal:", title, "bold", "yellow"), field("Publisher:", publisher or "n/a"),
+          field("ISSN:", ", ".join(m.get("ISSN") or [issn])), *([field("Subjects:", subjects)] if subjects else []),
+          field("DOIs:", f"{m['counts']['total-dois']:,} registered at Crossref", "blue") if m.get("counts") else "",
+          field("Predatory list:", f"WARNING - {hit} is on the list", "bold", "red") if hit
+          else field("Predatory list:", "not listed", "green"),
+          field("DOAJ:", "listed (vetted open-access journal)", "green") if d
+          else field("DOAJ:", "not listed", "dim"),
+          field("Record:", f"{o.get('works_count', 0):,} works, {o.get('cited_by_count', 0):,} citations, h-index {h}", "magenta") if o else "",
+          sep="\n")
+    if hit:
+        say(f"  Verdict: AVOID - the {hit} is on a predatory list.", "bold", "red")
+    elif d:
+        say("  Verdict: looks legitimate - not on the predatory list and vetted by DOAJ.", "bold", "green")
+    elif h >= ESTABLISHED_H:
+        say(f"  Verdict: looks established - not on the predatory list, and a strong citation record (h-index {h}).", "bold", "green")
+    else:
+        say("  Verdict: unclear - not on the predatory list, but not in DOAJ either. Many good subscription "
+            "journals are not in DOAJ: check Scopus / Web of Science / PubMed indexing before trusting it.", "yellow")
+
+
 def flags(m, lists):
     """Reasons to be careful with a paper: predatory journal/publisher, retraction-type notices."""
     hit = check_predatory((m.get("container-title") or [""])[0], m.get("publisher", ""), lists)
@@ -770,6 +824,8 @@ def research(query, email, lists, confirm=None):
     """A DOI is processed directly; a topic/title lists studies and processes every pick (several at once).
     confirm(warnings) is asked before a flagged paper is fetched; only for a single study (parallel runs can't
     prompt, so flagged picks are skipped there). Returns the saved PDF paths."""
+    if issn := issn_of(query):
+        return journal_check(issn, lists) or []
     dois = [query] if extract_doi(query) else choose_study(query, lists)
     if len(dois) <= 1:
         return [p for p in (_safe(process, d, email, lists, confirm) for d in dois) if p]
@@ -780,6 +836,8 @@ def research(query, email, lists, confirm=None):
 
 def process(query, email, lists=True, confirm=None):
     """Metadata + safety checks, then open-access PDFs."""
+    if issn := issn_of(query):
+        return journal_check(issn, lists)
     early = extract_doi(query)
     oa = _BG.submit(find_oa, early, email) if early else None  # the slowest step starts while Crossref answers
     found = _lookup(query, lists)
@@ -845,6 +903,9 @@ def use_email(email):
 
 
 def summarize(results):
+    results = [r for r in results if not issn_of(r[0])]  # journal checks print a verdict; they save nothing
+    if not results:
+        return ""
     bad = [q for q, p in results if not p]
     head = f"\nDone: {paint(f'{len(results) - len(bad)} saved', 'green')}, {paint(f'{len(bad)} not saved', 'red' if bad else 'green')}"
     return "\n".join([head] + [paint(f"  - {q}", "red") for q in bad])
@@ -899,7 +960,7 @@ def run_batch(queries, email, lists):
 
 
 def interactive(email, lists):
-    print("PAPER FINDER - type a DOI, or a title/topic (+ optional year) to search. Empty line quits.")
+    print("PAPER FINDER - type a DOI, an ISSN (check a journal), or a title/topic (+ optional year). Empty line quits.")
     if not email:
         typed = input("Your email for Unpaywall (finds more free PDFs; Enter to skip): ").strip()
         if typed:

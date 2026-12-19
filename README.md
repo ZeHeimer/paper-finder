@@ -5,6 +5,7 @@ Type a DOI, title or topic. Paper Finder finds the paper, warns you about **pred
 ## Features
 
 - **DOI lookup**: paste a DOI or a doi.org URL. Clean papers download and open. Predatory or retracted ones ask for your OK first.
+- **Journal check by ISSN**: type an ISSN (`0028-0836`) to check a journal on its own. It shows the name, publisher and citation record, checks the predatory lists and DOAJ, and ends with a verdict: avoid, legitimate, established or unclear.
 - **Topic search**: a ranked list with year, citations per year, study type (RCT, review, ...), sample size (`n=`) and a free-PDF flag. Synonyms are added for you.
 - **Abstract preview** with colour-coded keywords and separate Background / Methods / Results / Conclusion sections.
 - **Legal open-access sources only**: Unpaywall, OpenAlex, CORE, Semantic Scholar, Europe PMC. It tries them in parallel and keeps the first PDF that really matches the paper.
@@ -36,6 +37,7 @@ Type a DOI, title or topic. Paper Finder finds the paper, warns you about **pred
 python paper_finder.py                          # interactive (or double-click "Paper Finder.bat")
 python paper_finder.py "10.1371/journal.pone.0033288"
 python paper_finder.py --email me@x.org "10.1371/journal.pone.0033288"
+python paper_finder.py 0028-0836                 # check a journal by ISSN
 python paper_finder.py --file list.txt          # one DOI or title per line, # = comment
 ```
 
@@ -58,6 +60,7 @@ Crossref, DataCite, OpenAlex, Europe PMC, Unpaywall, CORE, Semantic Scholar. Pre
 ## Limits
 
 - Developed and tested on Windows. Opening PDFs also has Mac/Linux support (`open` / `xdg-open`), which is untested.
+- The ISSN verdict is a guide, not proof: "established" means an OpenAlex h-index of 30 or more (`ESTABLISHED_H` in the code), and a journal missing from the predatory lists is not proven good.
 - The predatory lists are name-based and community-maintained: a miss does not prove a journal is good.
 - Only free, legal copies are downloaded. If none exists, it tells you.
 
