@@ -6,7 +6,7 @@ Legal open-access sources: Unpaywall (needs an email), OpenAlex, CORE, Semantic 
 Metadata from Crossref. Your email goes to Unpaywall, Crossref and OpenAlex only (their
 faster "polite" pools). PDFs and a .bib citation go to ./papers. API answers are cached 1 day.
 """
-import csv, hashlib, io, json, logging, os, re, sys, textwrap, threading, time
+import csv, hashlib, io, json, logging, os, re, subprocess, sys, textwrap, threading, time
 from datetime import date
 from difflib import get_close_matches
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -809,6 +809,17 @@ def process(query, email, lists=True, confirm=None):
                if links else "  No free legal copy found. Skipped.", "yellow" if links else "red")
 
 
+def open_file(path):
+    """Open a file in the default viewer on Windows, macOS or Linux; never raises."""
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)
+        else:
+            subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(path)], check=False)
+    except OSError:
+        pass
+
+
 def read_queries(file):
     lines = Path(file).read_text(encoding="utf-8").splitlines()
     return [q.strip() for q in lines if q.strip() and not q.lstrip().startswith("#")]
@@ -904,7 +915,7 @@ def interactive(email, lists):
         try:
             paths = research(q, email, lists, ask_ok)
             if len(paths) == 1:
-                os.startfile(paths[0])  # open the PDF (with several, just list them in ./papers)
+                open_file(paths[0])  # open the PDF (with several, just list them in ./papers)
         except (EOFError, KeyboardInterrupt):  # Ctrl+C or end of input inside a search/prompt: back to Study>
             say("\n  Cancelled.", "yellow")
         except requests.RequestException as e:

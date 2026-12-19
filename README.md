@@ -13,7 +13,7 @@ Type a DOI, title or topic. Paper Finder finds the paper, warns you about **pred
 
 ## Install (step by step)
 
-1. Install Python 3.10 or newer from https://www.python.org/downloads/ (tick "Add Python to PATH").
+1. Install Python 3 (developed and tested on 3.14) from https://www.python.org/downloads/ (tick "Add Python to PATH").
 2. Download this repo (green **Code** button, then **Download ZIP**) and unzip it.
 3. Open a terminal in that folder and run:
    ```
@@ -54,6 +54,7 @@ Crossref, DataCite, OpenAlex, Europe PMC, Unpaywall, CORE, Semantic Scholar. Pre
 
 ## Limits
 
+- Developed and tested on Windows. Opening PDFs also has Mac/Linux support (`open` / `xdg-open`), which is untested.
 - The predatory lists are name-based and community-maintained: a miss does not prove a journal is good.
 - Only free, legal copies are downloaded. If none exists, it tells you.
 
@@ -66,7 +67,7 @@ python -m pytest tests
 
 ## Credits
 
-Made with the help of [Claude](https://claude.com/claude-code) (Anthropic). Reviewed and tested by the author.
+Made with the help of [Claude](https://claude.com/claude-code) (Anthropic).
 
 ## License
 
