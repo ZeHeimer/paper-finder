@@ -1,0 +1,3 @@
+requests
+pypdf  # optional: detects wrong PDFs
+pytest  # tests only

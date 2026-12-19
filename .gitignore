@@ -1,0 +1,12 @@
+# personal
+email.txt
+openalex_key.txt
+run.bat
+icon.ico
+*.lnk
+# generated
+.cache/
+papers/
+__pycache__/
+*.pyc
+.pytest_cache/
