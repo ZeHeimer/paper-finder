@@ -43,7 +43,7 @@ def test_process_fetches_open_access_while_looking_up(monkeypatch, tmp_path):
         started.set()
         return [], []
 
-    def lookup(q, l):
+    def lookup(q, l, oa=None):
         assert started.wait(2), "find_oa did not start until the lookup finished"
         return "10.1234/x", {"DOI": "10.1234/x", "title": ["T"]}
 

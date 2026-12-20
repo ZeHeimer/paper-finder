@@ -1,5 +1,6 @@
 """Find a paper's DOI/ISSN, check predatory lists and retractions, fetch a free legal PDF.
 Type a journal ISSN (0028-0836) to check the journal alone: predatory lists + DOAJ, with a verdict.
+Type "related <DOI or title>" to browse papers OpenAlex links to it, then pick any to fetch.
 
 Usage: python paper_finder.py                (interactive window)
        python paper_finder.py [--email YOU@MAIL] [--file LIST.txt] "DOI or title" ...
@@ -7,28 +8,33 @@ Legal open-access sources: Unpaywall (needs an email), OpenAlex, CORE, Semantic 
 Metadata from Crossref. Your email goes to Unpaywall, Crossref and OpenAlex only (their
 faster "polite" pools). PDFs and a .bib citation go to ./papers. API answers are cached 1 day.
 """
-import csv, hashlib, io, json, logging, os, re, subprocess, sys, textwrap, threading, time
+import csv, hashlib, io, json, logging, os, re, shutil, subprocess, sys, textwrap, threading, time
 from datetime import date
 from difflib import get_close_matches
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 from pathlib import Path
 
 import requests
 
 HERE = Path(__file__).parent
-CACHE, PAPERS = HERE / ".cache", HERE / "papers"
+CACHE = HERE / ".cache"
+PAPERS = Path(os.environ.get("PAPER_FINDER_DIR") or HERE / "papers")  # phone: point this at the Downloads folder
 EMAIL_FILE = HERE / "email.txt"  # typed once by the user; sent only to Unpaywall
 UA = {"User-Agent": "paper-finder/1.0"}
 SESSION = requests.Session()  # reuses connections (keep-alive) across all requests
+_ADAPTER = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=32)  # many threads share it
+SESSION.mount("https://", _ADAPTER)
+SESSION.mount("http://", _ADAPTER)
 LIST_URL = ("https://raw.githubusercontent.com/stop-predatory-journals/"
             "stop-predatory-journals.github.io/master/_data/{}.csv")
 MAX_LINKS = 5
+OA_GRACE = 1.2  # seconds the slower open-access sources get once one source already gave a free link
 RETRIES, RETRY_CODES = 3, (429, 500, 502, 503, 504)
 USE_COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 STYLES = {"bold": 1, "dim": 2, "red": 31, "green": 32, "yellow": 33, "blue": 34, "magenta": 35, "cyan": 36,
           "black": 30, "white": 37, "on_blue": 44, "on_magenta": 45, "on_green": 42, "on_yellow": 43, "on_gray": 100}
 THIS_YEAR = date.today().year
-_BG = ThreadPoolExecutor(4)  # background work (open-access prefetch)
+_BG = ThreadPoolExecutor(8)  # background work (open-access prefetch)
 KEY_FILE = HERE / "openalex_key.txt"  # optional free key from openalex.org: lifts the shared daily limit
 LIMITED = set()  # hosts whose free daily quota ran out during this run
 MAILTO = None  # set once from the user's email; see use_email()
@@ -77,14 +83,19 @@ def norm(s):
 
 def load_beall():
     """Community-maintained continuation of Beall's list (name-based; has no ISSNs)."""
-    CACHE.mkdir(exist_ok=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
     out = {}
     for kind in ("journals", "publishers"):
         f = CACHE / f"{kind}.csv"
         if not f.exists() or time.time() - f.stat().st_mtime > 30 * 86400:
-            r = SESSION.get(LIST_URL.format(kind), headers=UA, timeout=30)
-            r.raise_for_status()
-            f.write_bytes(r.content)
+            try:
+                r = SESSION.get(LIST_URL.format(kind), headers=UA, timeout=30)
+                r.raise_for_status()
+                f.write_bytes(r.content)
+            except (requests.RequestException, OSError):
+                if not f.exists():  # offline with no copy yet: run without this list rather than crash
+                    out[kind] = []
+                    continue
         with f.open(encoding="utf-8") as fh:
             out[kind] = [r["name"] for r in csv.DictReader(fh) if r.get("name")]
     return out
@@ -112,11 +123,15 @@ def _listed(name, names):
 
 
 def crossref(query):
-    doi = extract_doi(query)
-    if doi:
-        j = get_json(f"https://api.crossref.org/works/{doi}")
-        return j["message"] if j else datacite(doi)  # arXiv/Zenodo/etc. DOIs live at DataCite
-    # Title search: OpenAlex ranks the real paper first far more often than Crossref.
+    doi = extract_doi(query) or title_doi(query)
+    if not doi:
+        return None
+    j = get_json(f"https://api.crossref.org/works/{doi}")
+    return j["message"] if j else datacite(doi)  # arXiv/Zenodo/etc. DOIs live at DataCite
+
+
+def title_doi(query):
+    """Best DOI for a title. OpenAlex ranks the real paper first far more often than Crossref."""
     query, year = split_year(query)
     params = {"search": query, "per-page": 5, "select": "doi,title"}
     if year:
@@ -128,7 +143,7 @@ def crossref(query):
         doi = pick_match(query, items)
     else:
         doi = pick_match(query, j.get("results", []))
-    return crossref(doi) if doi else None
+    return doi
 
 
 def datacite(doi):
@@ -161,7 +176,7 @@ def split_year(query):
 
 
 def saved_email():
-    return EMAIL_FILE.read_text().strip() if EMAIL_FILE.exists() else None
+    return EMAIL_FILE.read_text(encoding="utf-8-sig").strip() or None if EMAIL_FILE.exists() else None
 
 
 def save_email(email):
@@ -197,20 +212,61 @@ def _retry_after(r):
         return 0
 
 
+_MEM = {}  # cache key -> parsed answer, this run only (skips disk reads and JSON parsing)
+_INFLIGHT = {}  # cache key -> Event: a second caller waits for the first instead of a duplicate request
+_INFLIGHT_LOCK = threading.Lock()
+
+
+class _Miss:
+    """A failed answer in _MEM: repeat lookups in the same minute or two skip the network."""
+    def __init__(self, at):
+        self.at = at
+
+
 def get_json(url, retries=RETRIES, **params):
     """GET -> parsed JSON, or None on error (one bad source never stops the search).
 
-    Transient failures retry; good answers are cached for a day.
+    Transient failures retry; good answers are cached for a day. Identical concurrent calls share one request.
     """
+    key = json.dumps([url, {k: v for k, v in params.items() if k not in ("mailto", "api_key")}], sort_keys=True)
+    hit = _MEM.get(key)
+    if isinstance(hit, _Miss) and time.time() - hit.at > 120:
+        hit = _MEM.pop(key, None) and None  # a failure is remembered 2 minutes, then retried
+    if hit is not None or key in _MEM:
+        return None if isinstance(hit, _Miss) else hit
+    with _INFLIGHT_LOCK:
+        ev = _INFLIGHT.get(key)
+        mine = ev is None
+        if mine:
+            ev = _INFLIGHT[key] = threading.Event()
+    if not mine:
+        ev.wait(60)
+        hit = _MEM.get(key)
+        if hit is not None:
+            return None if isinstance(hit, _Miss) else hit
+    try:
+        data = _get_json(url, key, retries, params)
+        _MEM[key] = data if data is not None else _Miss(time.time())
+        return data
+    finally:
+        if mine:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT.pop(key, None)
+            ev.set()
+
+
+def _get_json(url, key, retries, params):
     host = url.split("/")[2]
     if MAILTO and re.search(r"crossref\.org|openalex\.org", url):
         params.setdefault("mailto", MAILTO)
     if "openalex.org" in host and openalex_key():
         params.setdefault("api_key", openalex_key())
-    key = json.dumps([url, {k: v for k, v in params.items() if k not in ("mailto", "api_key")}], sort_keys=True)
     f = CACHE / "api" / (hashlib.sha1(key.encode()).hexdigest() + ".json")
     if f.exists() and time.time() - f.stat().st_mtime < 86400:
-        return json.loads(f.read_text(encoding="utf-8"))
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            f.unlink(missing_ok=True)  # corrupt/half-written cache entry: refetch
     if host in LIMITED:
         return None
     for attempt in range(retries):
@@ -255,8 +311,22 @@ def find_oa(doi, email):
         (f"https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}", {"fields": "openAccessPdf"},
          lambda j: (pick_s2(j),)),
     ]
-    with ThreadPoolExecutor(len(sources)) as ex:
-        results = list(ex.map(lambda s: get_json(s[0], retries=1, **s[1]), sources))  # no retry: the other sources cover a slow one
+    ex = ThreadPoolExecutor(len(sources))
+    futs = {ex.submit(get_json, s[0], retries=1, **s[1]): i for i, s in enumerate(sources)}  # no retry: others cover
+    results, deadline, seen = [None] * len(sources), None, set()
+    try:
+        for f in as_completed(futs, timeout=40):
+            seen.add(f)
+            results[futs[f]] = j = f.result()
+            if j and any(sources[futs[f]][2](j)):  # first free link found
+                deadline = time.time() + OA_GRACE
+                break
+        if deadline:  # give the slower sources a short grace period, not their full timeout
+            for f in as_completed([f for f in futs if f not in seen], timeout=max(0, deadline - time.time())):
+                results[futs[f]] = f.result()
+    except TimeoutError:
+        pass  # stragglers keep running and land in the cache for next time
+    ex.shutdown(wait=False)
     for (_, _, pick), j in zip(sources, results):
         if j:
             add(*pick(j))
@@ -297,8 +367,26 @@ def is_pdf(b):
     return b[:5] == b"%PDF-"
 
 
-def _save_pdf(url, path):
-    """Stream the URL straight to disk; give up at once if the first bytes aren't a PDF (bot-check pages). True if saved."""
+_PDF_META_RE = re.compile(
+    r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)'
+    r'|<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']citation_pdf_url'
+    r'|<(?:embed|iframe)[^>]+src=["\']([^"\']+?\.pdf[^"\']*)'
+    r'|<a[^>]+href=["\']([^"\']+?\.pdf(?:[?#][^"\']*)?)["\']', re.I)
+
+
+def pdf_link_in_html(html, base):
+    """PDF URL a landing page points to (citation_pdf_url meta, an embed/iframe, a .pdf link), or None."""
+    from urllib.parse import urljoin
+    m = _PDF_META_RE.search(html)
+    if not m:
+        return None
+    href = next(g for g in m.groups() if g).replace("&amp;", "&").split("#")[0]
+    return urljoin(base, "https:" + href if href.startswith("//") else href)
+
+
+def _save_pdf(url, path, follow=True):
+    """Stream the URL straight to disk. An HTML landing page is searched once for its PDF link (publishers,
+    repositories); anything else that isn't a PDF (bot-check pages) is dropped. True if saved."""
     tmp = path.with_name(path.name + ".part")
     try:
         with SESSION.get(url, headers=UA, timeout=(5, 8), stream=True) as r:
@@ -307,14 +395,18 @@ def _save_pdf(url, path):
             chunks = r.iter_content(64 * 1024)
             first = next(chunks, b"")
             if not is_pdf(first):
-                return False
+                if not follow or "html" not in r.headers.get("Content-Type", ""):
+                    return False
+                body = first + b"".join(c for _, c in zip(range(30), chunks))  # first ~2 MB is plenty
+                link = pdf_link_in_html(body.decode(r.encoding or "utf-8", "replace"), r.url)
+                return bool(link) and link != url and _save_pdf(link, path, follow=False)
             with tmp.open("wb") as fh:
                 fh.write(first)
                 for c in chunks:
                     fh.write(c)
         os.replace(tmp, path)
         return True
-    except requests.RequestException:
+    except (requests.RequestException, OSError):
         tmp.unlink(missing_ok=True)
         return False
 
@@ -345,7 +437,7 @@ def _pdf_text(path):
 
 def download(urls, path, title=None):
     """Try every link at once (4 at a time); the first real PDF of the right paper wins. Returns path or None."""
-    PAPERS.mkdir(exist_ok=True)
+    PAPERS.mkdir(parents=True, exist_ok=True)
     cands = [path.with_name(f"{path.stem}.try{i}.pdf") for i in range(len(urls))]
     done = threading.Event()
 
@@ -356,7 +448,7 @@ def download(urls, path, title=None):
         return ok
 
     say(f"  Trying {len(urls)} download link(s)...", "dim")
-    ex = ThreadPoolExecutor(max(1, min(4, len(urls))))
+    ex = ThreadPoolExecutor(max(1, min(8, len(urls))))
     try:
         futs = {ex.submit(attempt, u, c): c for u, c in zip(urls, cands)}
         for f in as_completed(futs):
@@ -384,8 +476,32 @@ def pub_date(m):
 
 
 def retraction(m):
-    """Crossref update notices that are retractions, withdrawals or expressions of concern."""
-    return [u["type"] for u in m.get("updated-by") or [] if re.search("retract|withdraw|concern", u.get("type", ""), re.I)]
+    """Crossref update notices that are retractions, withdrawals or expressions of concern (plus OpenAlex's flag,
+    which also draws on Retraction Watch, when Crossref has no notice)."""
+    found = [u["type"] for u in m.get("updated-by") or [] if re.search("retract|withdraw|concern", u.get("type", ""), re.I)]
+    return found or (["retraction (OpenAlex)"] if m.get("_oa_retracted") else [])
+
+
+def openalex_work(doi):
+    """OpenAlex record for a DOI ({} on failure). Same URL as find_oa(), so the two share one cached answer."""
+    return get_json(f"https://api.openalex.org/works/doi:{doi}", retries=1) or {}
+
+
+def apa(m):
+    """APA 7 style reference from Crossref metadata (good enough to paste; check odd cases by hand)."""
+    names = [f'{a.get("family", "")}, {" ".join(p[0] + "." for p in re.split(r"[\s-]+", a.get("given", "")) if p)}'
+             .strip(", ") if a.get("family") else a.get("name", "") for a in m.get("author") or []]
+    names = [n for n in names if n]
+    if len(names) > 20:
+        names = names[:19] + ["...", names[-1]]
+    who = ", ".join(names[:-1]) + (", & " if len(names) > 1 and names[-2] != "..." else " " if len(names) > 1 else "") + (names[-1] if names else "")
+    year = ((m.get("issued") or {}).get("date-parts") or [[None]])[0][0] or "n.d."
+    title = (m.get("title") or [""])[0].rstrip(".")
+    src = (m.get("container-title") or [""])[0]
+    vol = (m.get("volume") or "") + (f'({m["issue"]})' if m.get("issue") else "")
+    tail = ", ".join(x for x in (src, vol, m.get("page") or "") if x)
+    return " ".join(x for x in (f"{who} ({year})." if who else f"({year}).", f"{title}.", f"{tail}." if tail else "",
+                                 f"https://doi.org/{m['DOI'].lower()}") if x)
 
 
 def bibtex(m):
@@ -398,13 +514,22 @@ def bibtex(m):
     return f"@article{{{pdf_name(m)},\n{body}}}\n"  # shortcut: always @article, edit by hand for books
 
 
-def _lookup(query, lists):
+def _lookup(query, lists, oa_start=None):
     """Shared front half of process(): print metadata + safety checks; (DOI, metadata) or None."""
     say(f"\n=== {query}", "bold", "cyan")
-    m = crossref(query)
+    early = extract_doi(query) or title_doi(query)
+    if early:  # DOI known: OpenAlex record and the open-access hunt run while Crossref answers
+        w_job = _BG.submit(openalex_work, early)
+        if oa_start:
+            oa_start(early)
+    m = crossref(early) if early else None
     if not m:
         return say("  No DOI found.", "red")
     doi = m["DOI"].lower()
+    if early != doi:
+        w_job = _BG.submit(openalex_work, doi)
+    if oa_start:
+        oa_start(doi)
     title = (m.get("title") or ["?"])[0]
     if not extract_doi(query) and not title_match(split_year(query)[0], title):
         return say(f"  No confident match (closest: '{title}'). Try the DOI instead.", "yellow")
@@ -413,17 +538,35 @@ def _lookup(query, lists):
     print(field("Match:", title, "bold"), field("DOI:", doi, "blue"), field("Journal:", journal, "yellow"),
           field("Published:", pub_date(m), "magenta"),
           field("ISSN:", ", ".join(m.get("ISSN", [])) or "n/a"), field("Publisher:", publisher), sep="\n")
+    w = w_job.result()
+    m["_oa_retracted"] = w.get("is_retracted")
+    if w:
+        oa = (w.get("open_access") or {}).get("oa_status") or "?"
+        print(field("Citations:", f"{w.get('cited_by_count', 0):,}", "cyan"),
+              field("Open access:", oa, "green" if oa not in ("closed", "?") else "dim"), sep="\n")
     hit = check_predatory(journal, publisher, lists)
     print(field("Predatory list:", f"WARNING - {hit} is on the list", "bold", "red") if hit
           else field("Predatory list:", "not listed", "green"))
     ret = retraction(m)
     print(field("Retraction:", f"WARNING - {', '.join(ret)} notice on record", "bold", "red") if ret
           else field("Retraction:", "none on record", "green"))
+    ps = peer_status("preprint" if m.get("subtype") == "preprint" else m.get("type"), "", hit)
+    print(field("Peer review:", PEER_TEXT[ps], PEER_COLOR[ps]))
+    print(field("Cite (APA):", apa(m)))
     return doi, m
 
 
+_LIB_LOCK = threading.Lock()
+
+
 def _saved(path, m):
-    path.with_suffix(".bib").write_text(bibtex(m), encoding="utf-8")
+    entry = bibtex(m)
+    path.with_suffix(".bib").write_text(entry, encoding="utf-8")
+    lib = PAPERS / "library.bib"  # every saved paper in one file, ready to import into Zotero/JabRef/LaTeX
+    with _LIB_LOCK:
+        have = lib.read_text(encoding="utf-8") if lib.exists() else ""
+        if f"doi = {{{m['DOI']}}}" not in have:
+            lib.write_text(have + entry + "\n", encoding="utf-8")
     return path
 
 
@@ -436,7 +579,8 @@ LOW_TYPES = {"editorial", "letter", "erratum", "paratext", "peer-review", "retra
 SEARCH_FIELDS = ("doi,title,publication_year,publication_date,cited_by_count,type,is_retracted,"
                  "open_access,primary_location,abstract_inverted_index")
 SORTS = {"r": ("relevance", None), "d": ("newest", lambda r: r["date"]), "c": ("citations/year", lambda r: r["cpy"]),
-         "n": ("sample size", lambda r: r["n"] or 0)}
+         "n": ("sample size", lambda r: r["n"] or 0),
+         "p": ("peer-reviewed first", lambda r: PEER_RANK[r.get("peer", "unclear")])}
 SYNONYMS = {  # starter list, edit freely: a term also matches these. Keys match by prefix ("squat" covers squats/squatting)
     "squat": ["resistance exercise", "resistance training"], "weightlift": ["resistance exercise", "resistance training"],
     "deadlift": ["resistance exercise"], "hypertrophy": ["muscle growth", "muscle size"],
@@ -457,6 +601,28 @@ _PEOPLE = (r"(?:participants|subjects|men|women|males|females|athletes|patients|
            r"players|lifters|trainees|students|children|boys|girls|persons|people)")
 SAMPLE_RES = [re.compile(r"\bn\s*=\s*(\d[\d,]*)", re.I),
               re.compile(rf"\b({_NUM})\s+(?:(?!years?\b|yrs?\b|old\b|aged\b)[\w-]+\s+){{0,3}}?{_PEOPLE}\b", re.I)]
+
+
+PEER_RANK = {"reviewed": 2, "unclear": 1, "preprint": 0, "doubtful": 0}
+PEER_LABEL = {"reviewed": "reviewed", "unclear": "?", "preprint": "PREPRINT", "doubtful": "doubtful"}
+PEER_COLOR = {"reviewed": "green", "unclear": "dim", "preprint": "red", "doubtful": "red"}
+PEER_TEXT = {"reviewed": "likely yes (published in a journal; one paper can't be checked on its own)",
+             "preprint": "NO - preprint, not peer-reviewed yet",
+             "doubtful": "doubtful - predatory journal",
+             "unclear": "unclear (not a regular journal article)"}
+
+
+def peer_status(kind, journal_type="", predatory=""):
+    """Best guess from metadata (no source says "peer-reviewed" outright):
+    preprint -> "preprint", predatory journal -> "doubtful", journal article -> "reviewed", else "unclear"."""
+    kind, journal_type = (kind or "").lower(), (journal_type or "").lower()
+    if kind in ("preprint", "posted-content") or journal_type in ("repository", "preprint server"):
+        return "preprint"
+    if predatory:
+        return "doubtful"
+    if kind in ("journal-article", "article", "review") and journal_type in ("", "journal"):
+        return "reviewed"
+    return "unclear"
 
 
 def abstract_text(inv):
@@ -554,7 +720,7 @@ def _openalex_rows(works, groups, lists):
                      "cpy": cites / max(1, THIS_YEAR - yr) if yr else 0.0, "n": sample_size(abstract),
                      "kind": study_kind(title, w.get("type")) or study_kind(abstract, rules=ABSTRACT_RULES),
                      "format": w.get("type") or "", "oa": bool((w.get("open_access") or {}).get("is_oa")),
-                     "retracted": bool(w.get("is_retracted")),
+                     "retracted": bool(w.get("is_retracted")), "srctype": src.get("type") or "",
                      "score": found + coverage(groups, title) - (w.get("type") in LOW_TYPES or "commentary" in title.lower()),
                      "predatory": check_predatory(journal, src.get("host_organization_name") or "", lists)})
     return rows
@@ -576,7 +742,8 @@ def _epmc_rows(expr, year, groups, lists):
                      "date": h.get("firstPublicationDate") or str(yr), "abstract": "", "n": None,
                      "cpy": cites / max(1, THIS_YEAR - yr) if yr else 0.0,
                      "kind": study_kind(h.get("pubType") or "") or study_kind(title, rules=KIND_RULES),
-                     "format": "article", "oa": h.get("isOpenAccess") == "Y", "retracted": False,
+                     "format": "preprint" if h.get("source") == "PPR" or "preprint" in (h.get("pubType") or "").lower() else "article",
+                     "srctype": "", "oa": h.get("isOpenAccess") == "Y", "retracted": False,
                      "score": coverage(groups, title), "predatory": check_predatory(journal, "", lists)})
     return rows
 
@@ -596,6 +763,8 @@ def search_studies(query, year, lists, n=None, page=1, fill=True):
         rows = _epmc_rows(expr, year, groups, lists) if page == 1 else []
     else:
         rows = _openalex_rows(works, groups, lists)
+    for r in rows:
+        r["peer"] = peer_status(r["format"], r.get("srctype", ""), r["predatory"])
     rows = sorted(rows, key=lambda r: -r["score"])[:n]  # stable: ties keep the source's order
     if fill:
         enrich(rows)
@@ -628,12 +797,13 @@ def _cell(text, width, *styles):
 
 
 def show_rows(rows, key):
-    say(f"\n  {'#':>2}  {'Year':<4}  {'Cit/yr':<6}  {'Type':<17} {'N':<6} {'Free':<4} Title  (journal)", "dim")
+    say(f"\n  {'#':>2}  {'Year':<4}  {'Cit/yr':<6}  {'Type':<17} {'Review':<9} {'N':<6} {'Free':<4} Title  (journal)", "dim")
     for i, r in enumerate(rows, 1):
         flags = "".join("  " + paint(t, "bold", "red") for t, on in
                         (("RETRACTED", r["retracted"]), (f"PREDATORY {r['predatory']}", r["predatory"])) if on)
         print(f"  {paint(str(i).rjust(2), 'bold')}  {_cell(r['year'], 4, 'magenta')}  {_cell(f'{r['cpy']:.1f}', 6, 'cyan')}  "
               f"{_cell(r['kind'] or r['format'] or '-', 17, 'yellow' if r['kind'] else 'dim')} "
+              f"{_cell(PEER_LABEL[r.get('peer', 'unclear')], 9, PEER_COLOR[r.get('peer', 'unclear')])} "
               f"{_cell('n=' + str(r['n']) if r['n'] else '-', 6, 'blue' if r['n'] else 'dim')} {_cell('PDF' if r['oa'] else '-', 4, 'green' if r['oa'] else 'dim')} "
               f"{r['title'][:70]}  {paint('(' + r['journal'][:28] + ')', 'dim')}{flags}")
     say(f"  sorted by {SORTS[key][0]}", "dim")
@@ -718,16 +888,35 @@ def show_abstract(r, groups=()):
         print("\n  highlighted: " + "  ".join(paint(label, *st) for _, label, st in HIGHLIGHTS))
 
 
-def choose_study(query, lists, ask=input):
-    """List studies for a topic/title; returns the DOIs the user picks ([] if they cancel)."""
-    topic, year = split_year(query)
-    pool = search_studies(topic, year, lists, fill=False)  # a whole ranked page (~50); shown SHOW at a time
+def related_rows(doi, lists):
+    """Papers OpenAlex links to this one (shared concepts and citations), most cited per year first."""
+    ids = [u.rsplit("/", 1)[-1] for u in openalex_work(doi).get("related_works") or []][:50]
+    if not ids:
+        return []
+    j = get_json("https://api.openalex.org/works", filter="openalex_id:" + "|".join(ids),
+                 **{"per-page": 50, "select": SEARCH_FIELDS})
+    works = [w for w in (j or {}).get("results", []) if extract_doi(w.get("doi") or "")]
+    rows = _openalex_rows(works, [], lists)
+    for r in rows:
+        r["peer"] = peer_status(r["format"], r.get("srctype", ""), r["predatory"])
+    return sorted(rows, key=lambda r: -r["cpy"])
+
+
+RELATED_RE = re.compile(r"^(?:related|similar)\s+(.+)$", re.I)
+
+
+def choose_study(query, lists, ask=input, pool=None):
+    """List studies for a topic/title (or a given pool, e.g. related papers); returns the DOIs picked ([] = cancel)."""
+    related = pool is not None
+    topic, year = (query, None) if related else split_year(query)
+    if not related:
+        pool = search_studies(topic, year, lists, fill=False)  # a whole ranked page (~50); shown SHOW at a time
     if not pool:
         say("  No studies found.", "red")
         return []
     rows, pool = pool[:SHOW], pool[SHOW:]
     key, page, redraw = "r", 1, True
-    groups = term_groups(topic_terms(topic))  # for highlighting in abstract previews
+    groups = [] if related else term_groups(topic_terms(topic))  # for highlighting in abstract previews
     bg = ThreadPoolExecutor(2)  # while you read: fetch missing abstracts + study types, so "a#" is instant
     fills = [bg.submit(enrich, rows + pool)]
     try:
@@ -740,13 +929,13 @@ def choose_study(query, lists, ask=input):
             if redraw:
                 show_rows(shown, key)
             redraw = True
-            a = ask("  Pick # (1,3-5) | a# abstract | m=more | d=newest c=cites/yr n=sample size r=relevance | Enter=cancel > ").strip().lower()
+            a = ask("  Pick # (1,3-5) | a# abstract | m=more | d=newest c=cites/yr n=sample size p=peer-reviewed first r=relevance | Enter=cancel > ").strip().lower()
             if not a:
                 return []
             if a in SORTS:
                 key = a
             elif a == "m":
-                if len(pool) < SHOW:  # top up from the next page (fetched only now: each search call counts against quotas)
+                if len(pool) < SHOW and not related:  # top up from the next page (fetched only now: each search call counts against quotas)
                     page += 1
                     have = {r["doi"] for r in rows + pool}
                     fresh = [r for r in search_studies(topic, year, lists, page=page, fill=False) if r["doi"] not in have]
@@ -765,7 +954,7 @@ def choose_study(query, lists, ask=input):
             elif picks := parse_picks(a, len(shown)):
                 return [shown[i - 1]["doi"] for i in picks]
             else:
-                say(f"  Type a number 1-{len(shown)} (or 1,3-5), a#, m, d, c, n, r or press Enter.", "yellow")
+                say(f"  Type a number 1-{len(shown)} (or 1,3-5), a#, m, d, c, n, p, r or press Enter.", "yellow")
     finally:
         bg.shutdown(wait=False, cancel_futures=True)
 
@@ -826,7 +1015,22 @@ def research(query, email, lists, confirm=None):
     prompt, so flagged picks are skipped there). Returns the saved PDF paths."""
     if issn := issn_of(query):
         return journal_check(issn, lists) or []
-    dois = [query] if extract_doi(query) else choose_study(query, lists)
+    if (rel := RELATED_RE.match(query)) and not extract_doi(rel.group(1)):
+        m = crossref(rel.group(1))  # "related <title>": resolve the title to a DOI first
+        rel = m and RELATED_RE.match(f"related {m['DOI']}")
+        if not rel:
+            say("  No DOI found for that title.", "red")
+            return []
+    if rel:
+        doi = extract_doi(rel.group(1))
+        say(f"\n=== Papers related to {doi}", "bold", "cyan")
+        rows = related_rows(doi, lists)
+        if not rows:
+            say("  OpenAlex lists no related papers for this DOI.", "yellow")
+            return []
+        dois = choose_study(query, lists, pool=rows)
+    else:
+        dois = [query] if extract_doi(query) else choose_study(query, lists)
     if len(dois) <= 1:
         return [p for p in (_safe(process, d, email, lists, confirm) for d in dois) if p]
     results = _parallel(dois, lambda d: _safe(process, d, email, lists, None))
@@ -834,13 +1038,20 @@ def research(query, email, lists, confirm=None):
     return [p for _, p in results if p]
 
 
-def process(query, email, lists=True, confirm=None):
+def process(query, email, lists, confirm=None):
     """Metadata + safety checks, then open-access PDFs."""
     if issn := issn_of(query):
         return journal_check(issn, lists)
-    early = extract_doi(query)
-    oa = _BG.submit(find_oa, early, email) if early else None  # the slowest step starts while Crossref answers
-    found = _lookup(query, lists)
+    jobs = {}
+
+    def oa_start(d):  # the slowest step starts as soon as the DOI is known (results shared via get_json)
+        if d not in jobs:
+            jobs[d] = threading.Thread(target=find_oa, args=(d, email), daemon=True)
+            jobs[d].start()
+
+    if early := extract_doi(query):
+        oa_start(early)
+    found = _lookup(query, lists, oa_start)
     if not found:
         return
     doi, m = found
@@ -854,7 +1065,7 @@ def process(query, email, lists=True, confirm=None):
         say(f"  Already saved: {path}", "green")
         return _saved(path, m)
 
-    pdfs, pages = oa.result() if oa and early == doi else find_oa(doi, email)
+    pdfs, pages = find_oa(doi, email)  # instant if the early hunt finished; else joins its in-flight requests
     links = pdfs + pages
     for p in links[:MAX_LINKS]:
         print(field("Free link:", p, "cyan"))
@@ -868,18 +1079,22 @@ def process(query, email, lists=True, confirm=None):
 
 
 def open_file(path):
-    """Open a file in the default viewer on Windows, macOS or Linux; never raises."""
+    """Open a file or URL in the default app on Windows, Android (Termux), macOS or Linux; never raises."""
     try:
         if sys.platform == "win32":
             os.startfile(path)
         else:
-            subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(path)], check=False)
+            cmd = "termux-open" if shutil.which("termux-open") else "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.run([cmd, str(path)], check=False)
     except OSError:
         pass
 
 
 def read_queries(file):
-    lines = Path(file).read_text(encoding="utf-8").splitlines()
+    try:
+        lines = Path(file).read_text(encoding="utf-8-sig").splitlines()
+    except OSError as e:
+        sys.exit(f"Cannot read {file}: {e.strerror}")
     return [q.strip() for q in lines if q.strip() and not q.lstrip().startswith("#")]
 
 
@@ -887,13 +1102,25 @@ def parse_args(argv):
     email, queries = os.environ.get("PF_EMAIL"), []
     it = iter(argv)
     for a in it:
-        if a == "--email":
-            email = next(it)
-        elif a == "--file":
-            queries += read_queries(next(it))
+        if a in ("-h", "--help"):
+            sys.exit(__doc__)
+        if a in ("--email", "--file"):
+            val = next(it, None)
+            if val is None:
+                sys.exit(f"{a} needs a value.")
+            if a == "--email":
+                email = val
+            else:
+                queries += read_queries(val)
         else:
             queries.append(a)
     return email, queries
+
+
+def prewarm():
+    """Open TLS connections to the busiest hosts in the background, so the first real lookup skips ~0.1-0.3 s of handshakes."""
+    for host in ("api.crossref.org", "api.openalex.org", "api.unpaywall.org", "api.semanticscholar.org", "api.core.ac.uk"):
+        _BG.submit(lambda h=host: SESSION.head(f"https://{h}/", headers=UA, timeout=5))
 
 
 def use_email(email):
@@ -960,7 +1187,8 @@ def run_batch(queries, email, lists):
 
 
 def interactive(email, lists):
-    print("PAPER FINDER - type a DOI, an ISSN (check a journal), or a title/topic (+ optional year). Empty line quits.")
+    print("PAPER FINDER - type a DOI, an ISSN (check a journal), a title/topic (+ optional year),\n"
+          "or 'related <DOI or title>' for similar papers. Empty line quits.")
     if not email:
         typed = input("Your email for Unpaywall (finds more free PDFs; Enter to skip): ").strip()
         if typed:
@@ -989,7 +1217,9 @@ if __name__ == "__main__":
         os.system("")  # switches on ANSI colours in the Windows console
     email, queries = parse_args(sys.argv[1:])
     email = use_email(email or saved_email())
-    prune_cache()
+    prewarm()
+    _BG.submit(lambda: __import__("pypdf"))  # warm the PDF checker's import while the user types
+    _BG.submit(prune_cache)  # housekeeping off the startup path
     lists = load_beall()
     try:
         if queries:

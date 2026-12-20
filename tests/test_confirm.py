@@ -15,7 +15,7 @@ def offline(monkeypatch, tmp_path):
 
 def _setup(monkeypatch, m):
     got = []
-    monkeypatch.setattr(pf, "_lookup", lambda q, l: ("10.1234/x", m))
+    monkeypatch.setattr(pf, "_lookup", lambda q, l, oa=None: ("10.1234/x", m))
     monkeypatch.setattr(pf, "download", lambda urls, path, title=None: got.append(path) or path)
     return got
 
